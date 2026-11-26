@@ -47,7 +47,7 @@ html_content = """<!DOCTYPE html>
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
-    <title>BingX 前100名起漲噴發追蹤系統</title>
+    <title>BingX 前100名起漲噴發追蹤系統 (Top 10 · 永久帳本)</title>
     <style>
         :root {
             --bg: #0b0e11;
@@ -90,7 +90,7 @@ html_content = """<!DOCTYPE html>
 </head>
 <body>
     <div class="gauge-card">
-        <div style="font-size: 0.8rem; color: var(--text-sub);">📊 BingX 前 100 名起漲噴發追蹤系統 (最多 10 檔)</div>
+        <div style="font-size: 0.8rem; color: var(--text-sub);">📊 BingX 前 100 名起漲噴發追蹤系統 (最多 10 檔 · 排除美股代幣)</div>
         <div class="gauge-score">正要噴發標的掃描中</div>
         <div style="font-size: 0.78rem; color: var(--green); margin-top: 4px;">🟢 止損 -2% · 正盈利回檔 10% 移至失效區</div>
         <div class="sync-status" id="sync-status">同步狀態：正在連線...</div>
@@ -100,13 +100,28 @@ html_content = """<!DOCTYPE html>
         <div class="tab-btn" id="tab-expired" onclick="switchView('expired')">⚠️ 已失效 / 迴避</div>
         <div class="tab-btn" id="tab-monthly" onclick="switchView('monthly')">📊 每月覆盤統計</div>
     </div>
-    <div id="view-tracking" class="view-section active-view"><div id="market-feed"><div class="loading">正在從漲幅榜前 100 名篩選正要噴發的幣種...</div></div></div>
+    <div id="view-tracking" class="view-section active-view"><div id="market-feed"><div class="loading">正在從漲幅榜前 100 名篩選正要噴發的加密幣種...</div></div></div>
     <div id="view-expired" class="view-section"><div id="expired-feed"><div class="loading">目前尚無回檔失效標的...</div></div></div>
     <div id="view-monthly" class="view-section"><div id="monthly-feed"><div class="loading">正在統計每月表現...</div></div></div>
     <script>
-        let globalData = [], globalFundingRate = {}, activeSignals = {}, expiredSignals = {}, alertCounts = {}, currentTab = 'tracking';
+        const MAX_TRACKED = 10;
+        let globalData = [], globalFundingRate = {}, activeSignals = {}, expiredSignals = {}, alertCounts = {}, monthlyLedger = {}, currentTab = 'tracking';
         let isFetching = false;
-        const STORAGE_KEY = 'bingx_prepump_v1', EXPIRED_KEY = 'bingx_prepump_expired_v1', COUNTS_KEY = 'bingx_prepump_counts_v1';
+        const STORAGE_KEY = 'bingx_prepump10_v3', EXPIRED_KEY = 'bingx_prepump10_expired_v3', COUNTS_KEY = 'bingx_prepump10_counts_v3', LEDGER_KEY = 'bingx_monthly_ledger_v1';
+
+        function isStockTokenSymbol(sym) {
+            const base = sym.replace('-USDT', '').toUpperCase();
+            if (base.startsWith('NCSK')) return true;
+            if (base.endsWith('USD') && base.length > 4) return true;
+            return false;
+        }
+
+        function getCurrentMonthStr() {
+            const d = new Date();
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            return `${y}-${m}`;
+        }
 
         function switchView(tabName) {
             currentTab = tabName;
@@ -122,30 +137,53 @@ html_content = """<!DOCTYPE html>
 
         function loadSignals() {
             let saved = localStorage.getItem(STORAGE_KEY);
-            if (saved) { try { activeSignals = JSON.parse(saved); } catch(e) { activeSignals = {}; } }
+            if (saved) {
+                try {
+                    let parsed = JSON.parse(saved);
+                    Object.keys(parsed).forEach(k => { if (isStockTokenSymbol(k)) delete parsed[k]; });
+                    activeSignals = parsed;
+                } catch(e) { activeSignals = {}; }
+            }
             let savedExpired = localStorage.getItem(EXPIRED_KEY);
-            if (savedExpired) { try { expiredSignals = JSON.parse(savedExpired); } catch(e) { expiredSignals = {}; } }
+            if (savedExpired) {
+                try {
+                    let parsed = JSON.parse(savedExpired);
+                    Object.keys(parsed).forEach(k => { if (isStockTokenSymbol(k)) delete parsed[k]; });
+                    expiredSignals = parsed;
+                } catch(e) { expiredSignals = {}; }
+            }
             let savedCounts = localStorage.getItem(COUNTS_KEY);
-            if (savedCounts) { try { alertCounts = JSON.parse(savedCounts); } catch(e) { alertCounts = {}; } }
+            if (savedCounts) {
+                try {
+                    let parsed = JSON.parse(savedCounts);
+                    Object.keys(parsed).forEach(k => { if (isStockTokenSymbol(k)) delete parsed[k]; });
+                    alertCounts = parsed;
+                } catch(e) { alertCounts = {}; }
+            }
+            let savedLedger = localStorage.getItem(LEDGER_KEY);
+            if (savedLedger) {
+                try {
+                    monthlyLedger = JSON.parse(savedLedger);
+                } catch(e) { monthlyLedger = {}; }
+            }
         }
 
         function saveSignals() {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(activeSignals));
             localStorage.setItem(EXPIRED_KEY, JSON.stringify(expiredSignals));
             localStorage.setItem(COUNTS_KEY, JSON.stringify(alertCounts));
+            localStorage.setItem(LEDGER_KEY, JSON.stringify(monthlyLedger));
         }
 
-        // 針對「正要噴發」計算分數：看即時追蹤動能與資金費率，避免只追 24h 已經暴漲很多的幣
         function getPrePumpScore(coin, diffPct, fundingRate) {
             let momentum = parseFloat(diffPct || 0);
-            // 24h 漲幅若在 3%~25% 給予起漲加分；超過 35% 則扣分，避免抓到已經噴很高的尾盤
             let earlyStageBonus = 0;
             if (coin.change24h >= 3 && coin.change24h <= 25) {
                 earlyStageBonus = 6;
             } else if (coin.change24h > 35) {
                 earlyStageBonus = -5;
             }
-            let fundingBonus = fundingRate < 0 ? Math.abs(fundingRate) * 2.5 : (fundingRate > 0.12 ? -1.5 : 0.5);
+            let fundingBonus = fundingRate < 0 ? Math.min(Math.abs(fundingRate) * 1.2, 3) : (fundingRate > 0.12 ? -1.5 : 0.5);
             return (momentum * 1.4) + earlyStageBonus + fundingBonus + (coin.change24h * 0.15);
         }
 
@@ -183,7 +221,7 @@ html_content = """<!DOCTYPE html>
                 if (json.premium) {
                     let pData = Array.isArray(json.premium) ? json.premium : [json.premium];
                     pData.forEach(item => {
-                        if (item.symbol && item.symbol.endsWith('-USDT')) {
+                        if (item.symbol && item.symbol.endsWith('-USDT') && !isStockTokenSymbol(item.symbol)) {
                             globalFundingRate[item.symbol] = parseFloat(item.lastFundingRate || 0) * 100;
                         }
                     });
@@ -192,7 +230,7 @@ html_content = """<!DOCTYPE html>
                 if (json.tickers && json.tickers.length > 0) {
                     let rawTickers = Array.isArray(json.tickers) ? json.tickers : [json.tickers];
                     globalData = rawTickers
-                        .filter(item => item.symbol && item.symbol.endsWith('-USDT'))
+                        .filter(item => item.symbol && item.symbol.endsWith('-USDT') && !isStockTokenSymbol(item.symbol))
                         .map(item => {
                             let last = parseFloat(item.lastPrice || item.close || 0);
                             let prev24h = parseFloat(item.prevClosePrice || item.openPrice || last);
@@ -212,7 +250,7 @@ html_content = """<!DOCTYPE html>
                         if (now - alertCounts[sym].lastTime > twentyFourHours) delete alertCounts[sym];
                     });
 
-                    // 1. 風控檢查 (-2% 止損或正盈利回檔 10%)
+                    // 1. 風控檢查與同步更新永久帳本（只進不出、數值只增不減）
                     Object.keys(activeSignals).forEach(sym => {
                         let coin = globalData.find(c => c.symbol === sym);
                         if (coin) {
@@ -221,6 +259,11 @@ html_content = """<!DOCTYPE html>
                             let prevMax = parseFloat(activeSignals[sym].maxGain || 0);
                             let syncedMax = Math.max(prevMax, currentGain, parseFloat(activeSignals[sym].initialMomentum || 0));
                             activeSignals[sym].maxGain = syncedMax;
+
+                            let ledgerId = activeSignals[sym].ledgerId;
+                            if (ledgerId && monthlyLedger[ledgerId]) {
+                                monthlyLedger[ledgerId].maxGain = Math.max(parseFloat(monthlyLedger[ledgerId].maxGain || 0), syncedMax);
+                            }
 
                             let shouldExpire = false;
                             let expireReason = "";
@@ -234,6 +277,11 @@ html_content = """<!DOCTYPE html>
                             }
 
                             if (shouldExpire) {
+                                if (ledgerId && monthlyLedger[ledgerId]) {
+                                    monthlyLedger[ledgerId].closed = true;
+                                    monthlyLedger[ledgerId].isStopLoss = expireReason.includes("止損");
+                                    monthlyLedger[ledgerId].reason = expireReason;
+                                }
                                 expiredSignals[sym] = {
                                     symbol: sym,
                                     firstAlertPrice: initPrice,
@@ -241,7 +289,7 @@ html_content = """<!DOCTYPE html>
                                     maxGain: syncedMax.toFixed(2),
                                     reason: expireReason,
                                     timestamp: now,
-                                    date: new Date().toISOString().slice(0, 7),
+                                    date: getCurrentMonthStr(),
                                     timeStr: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                                 };
                                 delete activeSignals[sym];
@@ -249,7 +297,7 @@ html_content = """<!DOCTYPE html>
                         }
                     });
 
-                    // 2. 從漲幅榜前 100 名中抓「正要噴發」的幣種（漲幅 >= 3% 且優先挑選剛起漲階段）
+                    // 2. 從漲幅榜前 100 名抓正要噴發的純加密幣種（最多 10 檔，寧缺勿濫）
                     let top100Pool = globalData.slice(0, 100);
                     let qualifiedCoins = top100Pool
                         .filter(coin => coin.change24h >= 3.0 && !expiredSignals[coin.symbol])
@@ -261,16 +309,20 @@ html_content = """<!DOCTYPE html>
                         })
                         .sort((a, b) => b.score - a.score);
 
-                    let selectedCoins = qualifiedCoins.slice(0, 10).map(x => x.coin);
+                    let selectedCoins = qualifiedCoins.slice(0, MAX_TRACKED).map(x => x.coin);
                     let selectedSymbols = selectedCoins.map(c => c.symbol);
 
                     Object.keys(activeSignals).forEach(sym => {
                         if (!selectedSymbols.includes(sym) && (activeSignals[sym].maxGain || 0) < 1.0) {
+                            let ledgerId = activeSignals[sym].ledgerId;
+                            if (ledgerId && monthlyLedger[ledgerId]) {
+                                monthlyLedger[ledgerId].closed = true;
+                            }
                             delete activeSignals[sym];
                         }
                     });
 
-                    selectedCoins.forEach(coin => {
+                    selectedCoins.forEach((coin, idx) => {
                         let sym = coin.symbol;
                         if (!activeSignals[sym]) {
                             let timeString = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -282,8 +334,20 @@ html_content = """<!DOCTYPE html>
                             }
 
                             let syncedInitGain = Math.max(0.2, parseFloat((coin.change24h * 0.12).toFixed(2)));
+                            let ledgerId = `${sym}_${now}_${idx}`;
+                            monthlyLedger[ledgerId] = {
+                                id: ledgerId,
+                                symbol: sym,
+                                month: getCurrentMonthStr(),
+                                maxGain: syncedInitGain,
+                                isStopLoss: false,
+                                closed: false,
+                                createdAt: now
+                            };
+
                             activeSignals[sym] = {
                                 symbol: sym,
+                                ledgerId: ledgerId,
                                 firstAlertPrice: coin.lastPrice,
                                 alertTime: timeString,
                                 initialMomentum: syncedInitGain,
@@ -297,7 +361,7 @@ html_content = """<!DOCTYPE html>
                     });
 
                     let activeKeys = Object.keys(activeSignals);
-                    if (activeKeys.length > 10) {
+                    if (activeKeys.length > MAX_TRACKED) {
                         activeKeys.sort((a, b) => {
                             let cA = globalData.find(c => c.symbol === a) || { change24h: 0, lastPrice: 1 };
                             let cB = globalData.find(c => c.symbol === b) || { change24h: 0, lastPrice: 1 };
@@ -305,8 +369,13 @@ html_content = """<!DOCTYPE html>
                             let diffB = ((cB.lastPrice - activeSignals[b].firstAlertPrice) / activeSignals[b].firstAlertPrice) * 100;
                             return getPrePumpScore(cB, diffB, globalFundingRate[b] || 0) - getPrePumpScore(cA, diffA, globalFundingRate[a] || 0);
                         });
-                        for (let i = 10; i < activeKeys.length; i++) {
-                            delete activeSignals[activeKeys[i]];
+                        for (let i = MAX_TRACKED; i < activeKeys.length; i++) {
+                            let dropSym = activeKeys[i];
+                            let ledgerId = activeSignals[dropSym].ledgerId;
+                            if (ledgerId && monthlyLedger[ledgerId]) {
+                                monthlyLedger[ledgerId].closed = true;
+                            }
+                            delete activeSignals[dropSym];
                         }
                     }
 
@@ -318,7 +387,7 @@ html_content = """<!DOCTYPE html>
             } catch (err) {
                 console.error("BingX 數據載入錯誤:", err);
                 const el = document.getElementById('sync-status');
-                if (el) el.textContent = "同步狀態：連線重試中...";
+                if (el) el.textContent = "同步狀態：喚醒/連線重試中...";
             } finally {
                 isFetching = false;
             }
@@ -415,17 +484,16 @@ html_content = """<!DOCTYPE html>
 
         function renderMonthlyStats() {
             let monthsData = {};
-            let allItems = Object.assign({}, activeSignals, expiredSignals);
+            let records = Object.values(monthlyLedger);
 
-            Object.keys(allItems).forEach(k => {
-                let item = allItems[k];
-                let m = item.date || new Date().toISOString().slice(0, 7);
+            records.forEach(item => {
+                let m = item.month || getCurrentMonthStr();
                 if (!monthsData[m]) {
                     monthsData[m] = { total: 0, p100: 0, p50_100: 0, p20_50: 0, p10_20: 0, stopLoss: 0 };
                 }
                 monthsData[m].total += 1;
                 let maxG = parseFloat(item.maxGain || 0);
-                if (item.reason && item.reason.includes("止損")) {
+                if (item.isStopLoss) {
                     monthsData[m].stopLoss += 1;
                 }
                 if (maxG >= 100) monthsData[m].p100 += 1;
@@ -496,5 +564,5 @@ if __name__ == "__main__":
 
   socketserver.TCPServer.allow_reuse_address = True
   with socketserver.TCPServer(("", PORT), MyHandler) as httpd:
-    print(f"🚀 BingX 前100名起漲噴發追蹤伺服器已在 Port {PORT} 啟動！")
+    print(f"🚀 BingX 前100名起漲噴發追蹤伺服器 (Top 10 · 永久帳本) 已在 Port {PORT} 啟動！")
     httpd.serve_forever()
